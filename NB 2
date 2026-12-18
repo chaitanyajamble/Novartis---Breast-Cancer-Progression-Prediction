@@ -1,0 +1,720 @@
+import os
+import re
+import time
+import warnings
+from pathlib import Path
+
+import numpy as np
+import pandas as pd
+
+warnings.filterwarnings("ignore")
+
+# --------------------------------------------------------------------------------------
+# Configuration
+# --------------------------------------------------------------------------------------
+DATA_DIR = Path(os.environ.get("DATA_DIR", "/-----/input/competitions/novartis-breastcancer"))
+OUT_DIR = Path(os.environ.get("OUT_DIR", "/-----/working"))
+IS_RERUN = bool(os.environ.get("-----_IS_COMPETITION_RERUN"))
+RUN_EDA = os.environ.get("RUN_EDA", "1") == "1" and not IS_RERUN
+RUN_CV = os.environ.get("RUN_CV", "1") == "1" and not IS_RERUN
+DOMAIN_ALIGN = os.environ.get("DOMAIN_ALIGN", "1") == "1"
+
+ID_COL, DOMAIN_COL = "USUBJID", "STUDYTYPE"
+TIME_COL, EVENT_COL = "PROGRESSDAY", "PROGRESS"
+
+SEED = 42
+N_SPLITS, N_REPEATS = 5, 3
+NTHREAD = os.cpu_count() or 2
+MIN_PREVALENCE = 0.02
+MIN_GROUP_FOR_ALIGN = 20  
+ADV_AUC_THRESHOLD = 0.85  
+
+
+WEIGHTS = {"xgb": 1.0, "cat": 1.0, "lgb": 1.0, "dt": 0.5, "cox": 0.5, "nn": 0.25}
+
+FLAG_BLOCKS = ["SAESOC_", "SAEHLG_", "CTCSOC_", "CTCHLG_", "MHSOC_", "MHHLG_", "CMATC_"]
+COUNT_COLS = ["SAECOUNT", "CTCCOUNT", "MHCOUNT", "CMCOUNT"]
+CATEGORICAL = ["ETHNIC", "MENOSTAT", "AGEGROUP", "STAGEINIT", "STAGEBSL", "HISTGRAD", "AEACNRIB"]
+UNKNOWN_CODES = (97, 98, 99)
+
+# Features known to be recorded differently between real-world and trial data
+SHIFT_PRONE = (["STAGEINITDAY", "STAGEINITDAY_LOG", "N_THERAPY", "N_METALOC"] + COUNT_COLS + [p + "SUM" for p in FLAG_BLOCKS]
+               + ["PMED_N", "PMED_NCLASS", "PMED_set_adj", "PMED_set_neoadj", "PMED_set_other", "PMED_firstStart",
+                  "PMED_lastEnd", "PRAD_N", "PRAD_other", "PRAD_lastStart", "PSUR_N", "PSUR_lastDays", "PSUR_firstDays"])
+
+
+def _optional(name):
+    try:
+        return __import__(name)
+    except Exception:
+        return None
+
+
+xgb = _optional("xgboost")
+lgb = _optional("lightgbm")
+cb = _optional("catboost")
+torch = _optional("torch")
+
+
+def log(msg):
+    print(msg, flush=True)
+
+
+# --------------------------------------------------------------------------------------
+# Loading and validation
+# --------------------------------------------------------------------------------------
+def find_file(name):
+    path = DATA_DIR / name
+    if path.exists():
+        return path
+    for root in (DATA_DIR, Path("/-----/input")):
+        if root.exists():
+            hits = list(root.rglob(name))
+            if hits:
+                return hits[0]
+    raise FileNotFoundError(f"{name} not found under {DATA_DIR} or /-----/input")
+
+
+def downcast(df):
+    for col in df.columns:
+        if col == ID_COL:
+            continue
+        if pd.api.types.is_float_dtype(df[col]):
+            df[col] = df[col].astype(np.float32)
+        elif pd.api.types.is_integer_dtype(df[col]):
+            df[col] = pd.to_numeric(df[col], downcast="integer")
+    return df
+
+
+def load_data():
+    train = pd.read_csv(find_file("train.csv"), dtype={ID_COL: str})
+    test = pd.read_csv(find_file("test.csv"), dtype={ID_COL: str})
+    try:
+        sample = pd.read_csv(find_file("sample_submission.csv"), dtype={ID_COL: str})
+    except FileNotFoundError:
+        sample = None
+
+    for col in (ID_COL, DOMAIN_COL):
+        if col not in train.columns or col not in test.columns:
+            raise ValueError(f"Required column {col} missing")
+    for col in (TIME_COL, EVENT_COL):
+        if col not in train.columns:
+            raise ValueError(f"Target column {col} missing from train")
+
+    for df in (train, test):
+        df[ID_COL] = df[ID_COL].str.strip()
+        feat = [c for c in df.columns if c != ID_COL]
+        df[feat] = df[feat].apply(pd.to_numeric, errors="coerce")
+    train[EVENT_COL] = train[EVENT_COL].round()
+    bad = train[TIME_COL].isna() | train[EVENT_COL].isna() | ~train[EVENT_COL].isin([0, 1]) | (train[TIME_COL] <= 0)
+    if bad.any():
+        log(f"Dropping {int(bad.sum())} train rows with invalid targets")
+        train = train.loc[~bad].reset_index(drop=True)
+    train = train.drop_duplicates(ID_COL).reset_index(drop=True)
+    if test[ID_COL].duplicated().any():
+        raise ValueError("Duplicate USUBJID in test.csv")
+    return downcast(train), downcast(test), sample
+
+
+# --------------------------------------------------------------------------------------
+# Metric 
+# --------------------------------------------------------------------------------------
+def concordance(time_, event, risk):
+    t = np.asarray(time_, dtype=np.float64)
+    e = np.asarray(event, dtype=bool)
+    r = np.asarray(risk, dtype=np.float64)
+    ti, tj = t[:, None], t[None, :]
+    permissible = (e[:, None] & (ti < tj)) | (e[:, None] & ~e[None, :] & (ti == tj))
+    n_pairs = permissible.sum()
+    if n_pairs == 0:
+        return np.nan
+    ri, rj = r[:, None], r[None, :]
+    score = (permissible & (ri > rj)).sum() + 0.5 * (permissible & (ri == rj)).sum()
+    return float(score / n_pairs)
+
+
+def stratified_concordance(df, risk):
+    scores = []
+    for _, idx in df.groupby(DOMAIN_COL).groups.items():
+        pos = df.index.get_indexer(idx)
+        c = concordance(df[TIME_COL].values[pos], df[EVENT_COL].values[pos], np.asarray(risk)[pos])
+        if not np.isnan(c):
+            scores.append(c)
+    return float(np.mean(scores))
+
+
+# --------------------------------------------------------------------------------------
+# EDA
+# --------------------------------------------------------------------------------------
+def run_eda(train, test, X):
+    try:
+        import matplotlib
+        matplotlib.use("Agg")
+        import matplotlib.pyplot as plt
+    except Exception:
+        log("matplotlib unavailable; skipping EDA plots")
+        return
+
+    eda_dir = OUT_DIR / "eda"
+    eda_dir.mkdir(parents=True, exist_ok=True)
+    log("EDA summary")
+    log(f"  train {train.shape}, test {test.shape}")
+    log("  train STUDYTYPE: " + str(train[DOMAIN_COL].value_counts().to_dict()))
+    log("  test STUDYTYPE: " + str(test[DOMAIN_COL].value_counts().to_dict()))
+    log(f"  event rate {train[EVENT_COL].mean():.3f}; median follow-up {train[TIME_COL].median():.0f} days")
+
+    fig, ax = plt.subplots(1, 3, figsize=(15, 4))
+    ax[0].hist(train[TIME_COL], bins=40, color="#3b6ea5")
+    ax[0].set(title="PROGRESSDAY", xlabel="days")
+    train[EVENT_COL].value_counts().sort_index().plot.bar(ax=ax[1], color="#3b6ea5")
+    ax[1].set(title="PROGRESS (event indicator)", xlabel="")
+    order = np.argsort(train[TIME_COL].values)
+    t_s, e_s = train[TIME_COL].values[order], train[EVENT_COL].values[order]
+    surv = np.cumprod(1 - e_s / (len(t_s) - np.arange(len(t_s))))
+    ax[2].step(t_s, surv, where="post", color="#3b6ea5")
+    ax[2].set(title="Kaplan-Meier, progression-free", xlabel="days", ylim=(0, 1))
+    fig.tight_layout()
+    fig.savefig(eda_dir / "target_overview.png", dpi=110)
+    plt.close(fig)
+
+    miss = train.drop(columns=[ID_COL]).isna().mean().sort_values(ascending=False)
+    miss = miss[miss > 0].head(25)
+    if len(miss):
+        fig, ax = plt.subplots(figsize=(8, 6))
+        miss[::-1].plot.barh(ax=ax, color="#b5523b")
+        ax.set(title="Top missing columns in train (raw)", xlabel="fraction missing")
+        fig.tight_layout()
+        fig.savefig(eda_dir / "missingness.png", dpi=110)
+        plt.close(fig)
+
+    cats = [c for c in ["AGEGROUP", "STAGEINIT", "MENOSTAT", "HISTGRAD"] if c in train.columns]
+    fig, axes = plt.subplots(1, len(cats), figsize=(4 * len(cats), 3.8))
+    for ax, c in zip(np.atleast_1d(axes), cats):
+        rate = train.groupby(c)[EVENT_COL].agg(["mean", "size"])
+        rate = rate[rate["size"] >= 10]
+        ax.bar(rate.index.astype(str), rate["mean"], color="#3b6ea5")
+        ax.set(title=f"Event rate by {c}", ylim=(0, 1))
+    fig.tight_layout()
+    fig.savefig(eda_dir / "event_rate_by_category.png", dpi=110)
+    plt.close(fig)
+
+    t = train[TIME_COL].values.astype(np.float64)
+    e = train[EVENT_COL].values.astype(bool)
+    perm = (e[:, None] & (t[:, None] < t[None, :])) | (e[:, None] & ~e[None, :] & (t[:, None] == t[None, :]))
+    n_pairs = perm.sum()
+    rows = []
+    for col in X.columns:
+        v = X[col].fillna(X[col].median()).values.astype(np.float64)
+        if np.ptp(v) == 0:
+            continue
+        s = ((perm & (v[:, None] > v[None, :])).sum() + 0.5 * (perm & (v[:, None] == v[None, :])).sum()) / n_pairs
+        rows.append((col, s))
+    uni = pd.DataFrame(rows, columns=["feature", "cindex"]).set_index("feature")
+    uni["strength"] = (uni["cindex"] - 0.5).abs()
+    top = uni.sort_values("strength", ascending=False).head(20)
+    log("  top univariate features (C-index, 0.5 = no signal): "
+        + ", ".join(f"{n} {r['cindex']:.3f}" for n, r in top.head(8).iterrows()))
+    fig, ax = plt.subplots(figsize=(8, 6))
+    ax.barh(top.index[::-1], top["cindex"][::-1] - 0.5, left=0.5, color="#3b6ea5")
+    ax.axvline(0.5, color="k", lw=0.8)
+    ax.set(title="Univariate C-index (top 20)", xlabel="C-index")
+    fig.tight_layout()
+    fig.savefig(eda_dir / "univariate_cindex.png", dpi=110)
+    plt.close(fig)
+    log(f"  EDA plots written to {eda_dir}")
+
+
+# --------------------------------------------------------------------------------------
+# Feature engineering 
+# --------------------------------------------------------------------------------------
+def build_features(df):
+    """Model features from a raw frame; no target and no STUDYTYPE."""
+    X = df.drop(columns=[c for c in (ID_COL, DOMAIN_COL, TIME_COL, EVENT_COL) if c in df.columns]).astype(np.float32)
+    for prefix in FLAG_BLOCKS:
+        cols = [c for c in X.columns if c.startswith(prefix)]
+        if cols:
+            X[cols] = X[cols].fillna(0)
+            X[prefix + "SUM"] = X[cols].sum(axis=1)
+    for col in ("ETHNIC", "HISTGRAD"):
+        if col in X:
+            X[col] = X[col].where(~X[col].isin(UNKNOWN_CODES), np.nan)
+    if "STAGEINITDAY" in X:
+        X["STAGEINITDAY_LOG"] = np.log1p(-X["STAGEINITDAY"].clip(upper=0))
+    meta = [c for c in X.columns if re.fullmatch(r"METALOC\d+", c)]
+    ther = [c for c in X.columns if re.fullmatch(r"THERAPY\d+", c)]
+    if meta:
+        X["N_METALOC"] = X[meta].sum(axis=1)
+    if ther:
+        X["N_THERAPY"] = X[ther].sum(axis=1)
+    if "AEACNRIB" in X:
+        X["AEACNRIB"] = X["AEACNRIB"].fillna(0)
+    return X
+
+
+def select_features(X_train, always_extra=()):
+    """Keep continuous/categorical/count columns and binary flags with usable prevalence."""
+    keep = []
+    always = set(CATEGORICAL) | set(COUNT_COLS) | {"STAGEINITDAY", "STAGEINITDAY_LOG"} | set(always_extra)
+    for col in X_train.columns:
+        if col in always:
+            if X_train[col].nunique(dropna=True) > 1:
+                keep.append(col)
+            continue
+        if MIN_PREVALENCE <= (X_train[col].fillna(0) != 0).mean() <= 1 - MIN_PREVALENCE:
+            keep.append(col)
+    return keep
+
+
+def auc_score(pos, neg):
+    """Rank-based AUC of a single feature (pos vs neg), NaN-safe."""
+    a, b = pos[~np.isnan(pos)], neg[~np.isnan(neg)]
+    if len(a) < 5 or len(b) < 5:
+        return 0.5
+    ranks = pd.Series(np.concatenate([a, b])).rank().values
+    return float((ranks[: len(a)].sum() - len(a) * (len(a) + 1) / 2) / (len(a) * len(b)))
+
+
+def shift_report(X_train, X_test, domains):
+    """Univariate train-vs-test AUC for numeric features against each large test group."""
+    found = {}
+    for d in np.unique(domains):
+        m = domains == d
+        if m.sum() < MIN_GROUP_FOR_ALIGN:
+            continue
+        for col in X_train.columns:
+            a = auc_score(X_test.loc[m, col].values.astype(float), X_train[col].values.astype(float))
+            found[col] = max(found.get(col, 0.0), abs(a - 0.5) + 0.5)
+    return pd.Series(found).sort_values(ascending=False)
+
+
+def quantile_align(X_train, X_test, domains, cols):
+    """Map each shift-prone test feature, per STUDYTYPE group, onto the training distribution."""
+    X_out = X_test.copy()
+    for d in np.unique(domains):
+        m = domains == d
+        if m.sum() < MIN_GROUP_FOR_ALIGN:
+            continue
+        for col in cols:
+            tr = X_train[col].dropna().values.astype(np.float64)
+            vals = X_test.loc[m, col].values.astype(np.float64)
+            ok = ~np.isnan(vals)
+            if len(tr) == 0 or ok.sum() == 0 or np.ptp(tr) == 0:
+                continue
+            q = (pd.Series(vals[ok]).rank(method="average").values - 0.5) / ok.sum()
+            aligned = vals.copy()
+            aligned[ok] = np.quantile(tr, np.clip(q, 0, 1))
+            X_out.loc[m, col] = aligned.astype(np.float32)
+    return X_out
+
+
+# --------------------------------------------------------------------------------------
+# Patient tables (longitudinal and prior-therapy records, all <= day 99)
+# --------------------------------------------------------------------------------------
+TABLE_NAMES = ["VS", "ECOG", "ECG", "QS1", "QS2", "PriorMED", "PriorRAD", "PriorSUR"]
+
+
+def find_table(split, name):
+    """Locate <split>/<name>.csv (train/ or test/ folder); returns None if absent."""
+    path = DATA_DIR / split / f"{name}.csv"
+    if path.exists():
+        return path
+    root = DATA_DIR if DATA_DIR.exists() else Path("/-----/input")
+    for hit in root.rglob(f"{name}.csv"):
+        if hit.parent.name.lower() == split:
+            return hit
+    return None
+
+
+def load_tables(split):
+    tables = {}
+    for name in TABLE_NAMES:
+        path = find_table(split, name)
+        if path is None:
+            log(f"  table {split}/{name}.csv not found; its features will be missing")
+            continue
+        try:
+            df = pd.read_csv(path, dtype={ID_COL: str})
+            df[ID_COL] = df[ID_COL].str.strip()
+            tables[name] = df
+        except Exception as exc:
+            log(f"  table {split}/{name}.csv unreadable ({type(exc).__name__}); skipped")
+    return tables
+
+
+def _num(df,cols):
+    for c in cols:
+        if c in df: df[c]=pd.to_numeric(df[c],errors='coerce')
+    return df
+def _base_last(df,day,val,lo=-35,hi=14):
+    """Value nearest to day 0 inside [lo,hi] (baseline) and value at the latest day (last)."""
+    d=df.dropna(subset=[day,val]).copy()
+    if d.empty: return pd.DataFrame(columns=['base','last','min','max','mean'])
+    b=d[(d[day]>=lo)&(d[day]<=hi)].assign(_a=lambda x:x[day].abs()).sort_values([ID_COL,'_a']).groupby(ID_COL)[val].first().rename('base')
+    last=d.sort_values([ID_COL,day]).groupby(ID_COL).agg(last=(val,'last'),lastday=(day,'last'),min=(val,'min'),max=(val,'max'),mean=(val,'mean'))
+    out=last.join(b)
+    out.loc[out['lastday']<=hi,'last']=np.nan   
+    return out.drop(columns='lastday')
+def build_table_features(T,ids):
+    """T: dict name->DataFrame (may be missing). Returns DataFrame indexed by ids. Only values <= day 99."""
+    F=pd.DataFrame(index=pd.Index(ids,name=ID_COL))
+    def add(df,prefix):
+        df=df.add_prefix(prefix); 
+        for c in df.columns: F[c]=df[c].reindex(F.index)
+    vs=T.get('VS')
+    if vs is not None and len(vs):
+        vs=_num(vs.copy(),['VSTESTDAY','HRTRATE','DIABP','SYSBP','WEIGHT','HEIGHT'])
+        vs['BMI']=vs['WEIGHT']/((vs['HEIGHT']/100)**2)
+        for v in ['WEIGHT','SYSBP','DIABP','HRTRATE','BMI']:
+            bl=_base_last(vs,'VSTESTDAY',v); add(bl[['base','last']],f'VS_{v}_')
+            F[f'VS_{v}_chg']=(F[f'VS_{v}_last']-F[f'VS_{v}_base'])
+        F['VS_WEIGHT_pct']=F['VS_WEIGHT_chg']/F['VS_WEIGHT_base']*100
+        F['VS_WEIGHT_min_pct']=((_base_last(vs,'VSTESTDAY','WEIGHT')['min'].reindex(F.index)-F['VS_WEIGHT_base'])/F['VS_WEIGHT_base']*100)
+        F['VS_HEIGHT']=vs.groupby(ID_COL)['HEIGHT'].median().reindex(F.index)
+    ec=T.get('ECOG')
+    if ec is not None and len(ec):
+        ec=_num(ec.copy(),['ECOGDAY','ECOG'])
+        bl=_base_last(ec,'ECOGDAY','ECOG'); add(bl[['base','last','max']],'ECOG_')
+        F['ECOG_chg']=F['ECOG_last']-F['ECOG_base']; F['ECOG_worsened']=(F['ECOG_max']>F['ECOG_base']).astype(float).where(F['ECOG_base'].notna())
+    eg=T.get('ECG')
+    if eg is not None and len(eg):
+        eg=_num(eg.copy(),['ECGDAY','QTCFTIME','QTINTERV','QTINTERCAT','RRINTERV','EGHEARTRAT'])
+        eg['QTCFTIME']=eg['QTCFTIME'].clip(300,600)   
+        for v in ['QTCFTIME','EGHEARTRAT']:
+            bl=_base_last(eg,'ECGDAY',v); add(bl[['base','last','max']],f'ECG_{v}_')
+        F['ECG_QTCF_chg']=F['ECG_QTCFTIME_last']-F['ECG_QTCFTIME_base']
+        F['ECG_QTCAT_max']=eg.groupby(ID_COL)['QTINTERCAT'].max().reindex(F.index)
+        # QRSINTERV / PRINTERV are always missing for STUDYTYPE 1 and are deliberately not used
+    for name,cols in (('QS1',['SCORE1','SCORE2','SCORE3']),('QS2',['SCORE4','SCORE5'])):
+        q=T.get(name)
+        if q is None or not len(q): continue
+        q=_num(q.copy(),['QSDAY']+cols)
+        for v in cols:
+            bl=_base_last(q,'QSDAY',v,lo=-35,hi=21); add(bl[['base','last','min','max']],f'{name}_{v}_')
+            F[f'{name}_{v}_chg']=F[f'{name}_{v}_last']-F[f'{name}_{v}_base']
+    pm=T.get('PriorMED')
+    F['PMED_N']=0.0
+    if pm is not None and len(pm):
+        pm=_num(pm.copy(),['PTMEDNAM','PTMEDSTARTDAY','PTMEDENDDAY','PTMEDSET','PTMEDBRESP','PTMEDREAS'])
+        g=pm.groupby(ID_COL)
+        F['PMED_N']=g.size().reindex(F.index).fillna(0)
+        F['PMED_NCLASS']=g['PTMEDNAM'].nunique().reindex(F.index).fillna(0)
+        for k in range(1,7): F[f'PMED_cls{k}']=(pm.assign(f=(pm.PTMEDNAM==k)).groupby(ID_COL)['f'].max().reindex(F.index).fillna(False)).astype(float)
+        for s,nm in ((1,'adj'),(2,'neoadj'),(3,'other')): F[f'PMED_set_{nm}']=(pm.assign(f=(pm.PTMEDSET==s)).groupby(ID_COL)['f'].sum().reindex(F.index).fillna(0))
+        F['PMED_anyPD']=(pm.assign(f=(pm.PTMEDBRESP==4)).groupby(ID_COL)['f'].max().reindex(F.index).fillna(False)).astype(float)
+        F['PMED_nProgStop']=(pm.assign(f=(pm.PTMEDREAS==1)).groupby(ID_COL)['f'].sum().reindex(F.index).fillna(0))
+        F['PMED_lastEnd']=-g['PTMEDENDDAY'].max().reindex(F.index)          # days since last prior therapy ended
+        F['PMED_firstStart']=-g['PTMEDSTARTDAY'].min().reindex(F.index)     # days since first prior therapy
+        F['PMED_ongoing']=(pm.assign(f=pm.PTMEDENDDAY.isna()).groupby(ID_COL)['f'].max().reindex(F.index).fillna(False)).astype(float)
+    pr=T.get('PriorRAD')
+    F['PRAD_N']=0.0
+    if pr is not None and len(pr):
+        pr=_num(pr.copy(),['RADIOSTARTDAY','RADIOENDDAY','RADIOSET','RADIOLOC'])
+        g=pr.groupby(ID_COL)
+        F['PRAD_N']=g.size().reindex(F.index).fillna(0)
+        for k in range(1,7): F[f'PRAD_loc{k}']=(pr.assign(f=(pr.RADIOLOC==k)).groupby(ID_COL)['f'].max().reindex(F.index).fillna(False)).astype(float)
+        F['PRAD_lastStart']=-g['RADIOSTARTDAY'].max().reindex(F.index)
+        F['PRAD_recent60']=(pr.assign(f=(pr.RADIOSTARTDAY>-60)).groupby(ID_COL)['f'].max().reindex(F.index).fillna(False)).astype(float)
+        F['PRAD_other']=(pr.assign(f=(pr.RADIOSET==3)).groupby(ID_COL)['f'].sum().reindex(F.index).fillna(0))
+    ps=T.get('PriorSUR')
+    F['PSUR_N']=0.0
+    if ps is not None and len(ps):
+        ps=_num(ps.copy(),['SURGERYDAY','SURGERYRESIDIS'])
+        g=ps.groupby(ID_COL)
+        F['PSUR_N']=g.size().reindex(F.index).fillna(0)
+        F['PSUR_lastDays']=-g['SURGERYDAY'].max().reindex(F.index)
+        F['PSUR_firstDays']=-g['SURGERYDAY'].min().reindex(F.index)
+        F['PSUR_residYes']=(ps.assign(f=(ps.SURGERYRESIDIS==1)).groupby(ID_COL)['f'].max().reindex(F.index).fillna(False)).astype(float)
+        F['PSUR_residUnk']=(ps.assign(f=(ps.SURGERYRESIDIS.isin([98,99]))).groupby(ID_COL)['f'].max().reindex(F.index).fillna(False)).astype(float)
+        F['PSUR_recent60']=(ps.assign(f=(ps.SURGERYDAY>-60)).groupby(ID_COL)['f'].max().reindex(F.index).fillna(False)).astype(float)
+    return F.astype(np.float32).reset_index()
+
+
+# --------------------------------------------------------------------------------------
+# Models. Each takes 
+# --------------------------------------------------------------------------------------
+def martingale_residuals(t, e):
+    """Cox null-model martingale residuals: observed events minus Nelson-Aalen expected events."""
+    order = np.argsort(t, kind="stable")
+    n = len(t)
+    cum_hazard = np.cumsum(e[order] / (n - np.arange(n)))
+    out = np.empty(n)
+    out[order] = cum_hazard
+    return e - out
+
+
+def rank01(x):
+    return pd.Series(x).rank(method="average").values / len(x)
+
+
+def prepare_linear(X_tr, X_te):
+    """Median impute, one-hot categorical codes, clip to the train range, standardise."""
+    A, B = X_tr.copy(), X_te.copy()
+    lo, hi = A.quantile(0.005), A.quantile(0.995)
+    A, B = A.clip(lo, hi, axis=1), B.clip(lo, hi, axis=1)
+    med = A.median()
+    A, B = A.fillna(med), B.fillna(med)
+    for col in [c for c in CATEGORICAL if c in A.columns]:
+        levels = sorted(A[col].astype(int).unique())
+        for lv in levels:
+            if (A[col].astype(int) == lv).mean() >= 0.01:
+                A[f"{col}_{lv}"] = (A[col].astype(int) == lv).astype(np.float32)
+                B[f"{col}_{lv}"] = (B[col].astype(int).clip(lower=min(levels), upper=max(levels)) == lv).astype(np.float32)
+        A, B = A.drop(columns=col), B.drop(columns=col)
+    mu, sd = A.mean(), A.std().replace(0, 1)
+    return ((A - mu) / sd).values.astype(np.float64), ((B - mu) / sd).values.astype(np.float64)
+
+
+def fit_cox_ridge(A, time_, event, lam):
+    from scipy.optimize import minimize
+
+    order = np.argsort(-time_, kind="stable")
+    X, e, ts = A[order], event[order].astype(np.float64), time_[order]
+    n, p = X.shape
+    tie_end = np.searchsorted(-ts, -ts, side="right") - 1
+
+    def objective(beta):
+        eta = X @ beta
+        m = eta.max()
+        w = np.exp(eta - m)
+        cum_w = np.cumsum(w)[tie_end]
+        ll = (e * (eta - m - np.log(cum_w))).sum()
+        cum_wx = np.cumsum(w[:, None] * X, axis=0)[tie_end]
+        grad = (e[:, None] * (X - cum_wx / cum_w[:, None])).sum(axis=0)
+        return -ll / n + lam * (beta @ beta), -grad / n + 2 * lam * beta
+
+    return minimize(objective, np.zeros(p), jac=True, method="L-BFGS-B", options={"maxiter": 300}).x
+
+
+def predict_cox(X_tr, t, e, X_te):
+    A, B = prepare_linear(X_tr, X_te)
+    return B @ fit_cox_ridge(A, t.astype(np.float64), e.astype(np.float64), 0.1)
+
+
+def predict_xgb(X_tr, t, e, X_te, seeds=3):
+    y = np.where(e == 1, t, -t).astype(np.float32)
+    dtrain, dtest = xgb.DMatrix(X_tr, label=y), xgb.DMatrix(X_te)
+    preds = []
+    for s in range(seeds):
+        params = dict(objective="survival:cox", eval_metric="cox-nloglik", max_depth=2, eta=0.03, subsample=0.7,
+                      colsample_bytree=0.5, min_child_weight=10, reg_lambda=5.0, tree_method="hist",
+                      nthread=NTHREAD, seed=SEED + s, verbosity=0)
+        booster = xgb.train(params, dtrain, 250)
+        preds.append(np.log(np.clip(booster.predict(dtest), 1e-9, None)))
+    return np.mean(preds, axis=0)
+
+
+def predict_cat(X_tr, t, e, X_te, seeds=3):
+    r = martingale_residuals(t, e)
+    preds = []
+    for s in range(seeds):
+        m = cb.CatBoostRegressor(loss_function="RMSE", iterations=500, learning_rate=0.03, depth=2, l2_leaf_reg=10,
+                                 rsm=0.5, random_seed=SEED + s, verbose=0, thread_count=NTHREAD,
+                                 allow_writing_files=False)
+        m.fit(X_tr, r)
+        preds.append(m.predict(X_te))
+    return np.mean(preds, axis=0)
+
+
+def predict_lgb(X_tr, t, e, X_te, seeds=3):
+    r = martingale_residuals(t, e)
+    preds = []
+    for s in range(seeds):
+        m = lgb.LGBMRegressor(n_estimators=300, learning_rate=0.02, num_leaves=4, max_depth=3, min_child_samples=30,
+                              subsample=0.7, subsample_freq=1, colsample_bytree=0.5, reg_lambda=10.0,
+                              random_state=SEED + s, verbose=-1, n_jobs=NTHREAD)
+        m.fit(X_tr, r)
+        preds.append(m.predict(X_te))
+    return np.mean(preds, axis=0)
+
+
+def predict_dt(X_tr, t, e, X_te):
+    """Discrete-time approach: classifiers for 'progressed by h days' at three horizons, rank-averaged."""
+    from sklearn.ensemble import HistGradientBoostingClassifier
+
+    out = []
+    for h in (365, 730, 1095):
+        usable = (e == 1) | (t > h)  
+        y = ((e == 1) & (t <= h)).astype(int)
+        if y[usable].sum() < 20 or (1 - y[usable]).sum() < 20:
+            continue
+        clf = HistGradientBoostingClassifier(max_depth=2, learning_rate=0.05, max_iter=120, min_samples_leaf=30,
+                                             l2_regularization=5.0, random_state=SEED)
+        clf.fit(X_tr[usable], y[usable])
+        out.append(rank01(clf.predict_proba(X_te)[:, 1]))
+    if not out:
+        raise RuntimeError("no usable horizon")
+    return np.mean(out, axis=0)
+
+
+def predict_nn(X_tr, t, e, X_te, seeds=5):
+    """Small DeepSurv-style network trained full-batch with the Cox partial likelihood."""
+    torch.set_num_threads(min(NTHREAD, 4))
+    A, B = prepare_linear(X_tr, X_te)
+    order = np.argsort(-t, kind="stable")
+    A_t = torch.tensor(A[order], dtype=torch.float32)
+    e_t = torch.tensor(e[order], dtype=torch.float32)
+    ts = t[order]
+    tie_end = torch.tensor(np.searchsorted(-ts, -ts, side="right") - 1)
+    B_t = torch.tensor(B, dtype=torch.float32)
+    preds = []
+    for s in range(seeds):
+        torch.manual_seed(SEED + s)
+        net = torch.nn.Sequential(torch.nn.Linear(A.shape[1], 16), torch.nn.ReLU(), torch.nn.Dropout(0.3),
+                                  torch.nn.Linear(16, 1))
+        opt = torch.optim.AdamW(net.parameters(), lr=0.01, weight_decay=0.05)
+        for _ in range(60):
+            net.train()
+            opt.zero_grad()
+            eta = net(A_t).squeeze(1)
+            log_risk_set = torch.logcumsumexp(eta, 0)[tie_end]
+            loss = -((eta - log_risk_set) * e_t).sum() / e_t.sum()
+            loss.backward()
+            opt.step()
+        net.eval()
+        with torch.no_grad():
+            preds.append(net(B_t).squeeze(1).numpy())
+    return np.mean(preds, axis=0)
+
+
+def available_models():
+    models = {"cox": predict_cox, "dt": predict_dt}
+    if xgb is not None:
+        models["xgb"] = predict_xgb
+    if cb is not None:
+        models["cat"] = predict_cat
+    if lgb is not None:
+        models["lgb"] = predict_lgb
+    if torch is not None:
+        models["nn"] = predict_nn
+    return models
+
+
+def run_models(models, X_tr, t, e, X_te):
+    """Fit every model; a failing model is logged and skipped."""
+    out = {}
+    for name, fn in models.items():
+        try:
+            pred = np.asarray(fn(X_tr, t, e, X_te), dtype=np.float64)
+            if np.isfinite(pred).all() and len(pred) == len(X_te):
+                out[name] = pred
+            else:
+                log(f"  model {name} returned invalid values; skipped")
+        except Exception as exc:
+            log(f"  model {name} failed ({type(exc).__name__}: {exc}); skipped")
+    if not out:
+        raise RuntimeError("All models failed")
+    return out
+
+
+def blend(preds, domains, weights=WEIGHTS):
+    """Weighted rank average inside each STUDYTYPE group."""
+    names = list(preds)
+    w = np.array([weights.get(n, 1.0) for n in names], dtype=np.float64)
+    w = w / w.sum()
+    out = np.zeros(len(domains))
+    for d in np.unique(domains):
+        m = domains == d
+        out[m] = sum(wi * rank01(preds[n][m]) for wi, n in zip(w, names))
+    return out
+
+
+# --------------------------------------------------------------------------------------
+# Cross-validation 
+# --------------------------------------------------------------------------------------
+def cross_validate(train, X, models):
+    from sklearn.model_selection import StratifiedKFold
+
+    t, e = train[TIME_COL].values.astype(np.float64), train[EVENT_COL].values.astype(int)
+    dom = train[DOMAIN_COL].values
+    scores = {n: [] for n in models}
+    scores["blend"] = []
+    scores["blend_equal"] = []
+    for rep in range(N_REPEATS):
+        skf = StratifiedKFold(N_SPLITS, shuffle=True, random_state=SEED + rep)
+        oof = {n: np.zeros(len(X)) for n in models}
+        for tr_idx, va_idx in skf.split(X, e):
+            fold = run_models(models, X.iloc[tr_idx], t[tr_idx], e[tr_idx], X.iloc[va_idx])
+            for n, p in fold.items():
+                oof[n][va_idx] = p
+        for n in models:
+            scores[n].append(stratified_concordance(train, oof[n]))
+        scores["blend"].append(stratified_concordance(train, blend(oof, dom)))
+        scores["blend_equal"].append(stratified_concordance(train, blend(oof, dom, {n: 1.0 for n in models})))
+    for n, v in scores.items():
+        log(f"  CV C-index {n:<12s} {np.mean(v):.4f} +/- {np.std(v):.4f}")
+    return scores
+
+
+# --------------------------------------------------------------------------------------
+# Submission
+# --------------------------------------------------------------------------------------
+def write_submission(test, scores, sample):
+    sub = pd.DataFrame({ID_COL: test[ID_COL].values, "prediction": np.asarray(scores, dtype=np.float64)})
+    sub["prediction"] = sub["prediction"].replace([np.inf, -np.inf], np.nan)
+    if sub["prediction"].isna().any():
+        fill = sub["prediction"].median() if sub["prediction"].notna().any() else 0.5
+        sub["prediction"] = sub["prediction"].fillna(fill)
+    assert len(sub) == len(test) and sub[ID_COL].is_unique, "Row count or duplicate id problem"
+    assert np.isfinite(sub["prediction"].values).all(), "Non-finite predictions"
+    if sample is not None:
+        assert set(sample[ID_COL]) == set(sub[ID_COL]), "IDs differ from sample_submission.csv"
+        sub = sub.set_index(ID_COL).loc[sample[ID_COL]].reset_index()
+    OUT_DIR.mkdir(parents=True, exist_ok=True)
+    path = OUT_DIR / "submission.csv"
+    sub.to_csv(path, index=False, encoding="utf-8")
+    return path, sub
+
+
+# --------------------------------------------------------------------------------------
+# Main
+# --------------------------------------------------------------------------------------
+def main():
+    start = time.time()
+    train, test, sample = load_data()
+
+    # Patient tables -> patient-level features 
+    tab_train = build_table_features(load_tables("train"), train[ID_COL].values).set_index(ID_COL)
+    tab_test = build_table_features(load_tables("test"), test[ID_COL].values).set_index(ID_COL)
+    tab_test = tab_test.reindex(columns=tab_train.columns)
+
+    X_all = pd.concat([build_features(train), tab_train.reindex(train[ID_COL].values).reset_index(drop=True)], axis=1)
+    keep = select_features(X_all, always_extra=tab_train.columns)
+    X_train = X_all[keep]
+    X_test = pd.concat([build_features(test).reset_index(drop=True),
+                        tab_test.reindex(test[ID_COL].values).reset_index(drop=True)], axis=1).reindex(columns=keep)
+    log(f"Features used: {len(keep)} ({len([c for c in keep if c in tab_train.columns])} from patient tables); "
+        f"models: {', '.join(available_models())}")
+    domains = test[DOMAIN_COL].values
+
+    if RUN_EDA:
+        run_eda(train, test, X_all)
+
+    if DOMAIN_ALIGN:
+        report = shift_report(X_train, X_test, domains)
+        align_cols = [c for c in SHIFT_PRONE if c in keep]
+        if len(report):
+            extra = [c for c in report.index[report >= ADV_AUC_THRESHOLD] if c not in align_cols]
+            align_cols += extra
+            log("  most shifted features (train vs test AUC): "
+                + ", ".join(f"{c} {v:.2f}" for c, v in report.head(6).items()))
+            X_test = quantile_align(X_train, X_test, domains, align_cols)
+            log(f"  aligned {len(align_cols)} shift-prone features to the training distribution")
+        else:
+            log("  test groups too small for domain alignment; features left unchanged")
+
+    models = available_models()
+    if RUN_CV:
+        log("Cross-validation (type 2 half of the score)")
+        cross_validate(train, X_train, models)
+
+    t, e = train[TIME_COL].values.astype(np.float64), train[EVENT_COL].values.astype(int)
+    preds = run_models(models, X_train, t, e, X_test)
+    log(f"Models in final blend: {', '.join(preds)}")
+    final = blend(preds, domains)
+    path, sub = write_submission(test, final, sample)
+    log(f"Submission written: {path} ({len(sub)} rows) in {time.time() - start:.1f}s")
+    return sub
+
+
+if __name__ == "__main__":
+    main()
